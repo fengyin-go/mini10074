@@ -1,8 +1,20 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
-import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type {
+  ActionResult,
+  EntryRow,
+  OverviewResult,
+  PageResult,
+  ReceiptRow,
+  RelatedRow,
+} from '@/data/types'
 
 export { moduleMeta }
+
+/** 每个动作提交时带上的请求号：同一个请求号重复送达只会生效一次。 */
+export function newRequestKey(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
 
 export async function listEntries(
   key: string,
@@ -26,10 +38,12 @@ export async function listEntries(
 export async function createEntry(
   key: string,
   values: Record<string, string>,
+  operator = '',
+  requestKey = '',
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}`, {
     method: 'POST',
-    body: JSON.stringify({ values }),
+    body: JSON.stringify({ values, operator, request_key: requestKey }),
   })
   return await response.json()
 }
@@ -38,11 +52,35 @@ export async function runAction(
   key: string,
   id: number,
   action: string,
+  options: {
+    operator?: string
+    expectedVersion?: number | null
+    requestKey?: string
+    values?: Record<string, string | number>
+  } = {},
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({
+      action,
+      operator: options.operator ?? '',
+      expected_version: options.expectedVersion ?? null,
+      request_key: options.requestKey ?? '',
+      values: options.values ?? {},
+    }),
   })
+  return await response.json()
+}
+
+export async function loadRelated(key: string, id: number): Promise<RelatedRow[]> {
+  const response = await request(`/api/${key}/${id}/related`)
+  if (!response.ok) throw new Error('关联单据读取失败')
+  return await response.json()
+}
+
+export async function loadReceipts(key: string, id: number): Promise<ReceiptRow[]> {
+  const response = await request(`/api/${key}/${id}/receipts`)
+  if (!response.ok) throw new Error('操作回执读取失败')
   return await response.json()
 }
 

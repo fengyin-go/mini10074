@@ -1,91 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-
-import {
-  createEntry,
-  downloadEntries,
-  listEntries,
-  moduleMeta,
-  runAction as applyAction,
-} from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import { useWorkbench } from '@/composables/useWorkbench'
 
 export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
-  const meta = moduleMeta(moduleKey)
-  const [rows, setRows] = useState<EntryRow[]>([])
-  const [total, setTotal] = useState(0)
-  const [errorMessage, setErrorMessage] = useState('')
-  const [filters, setFilters] = useState<Record<string, string>>({})
-  const [showCreate, setShowCreate] = useState(false)
-  const [creating, setCreating] = useState(false)
-  const [createValues, setCreateValues] = useState<Record<string, string>>({})
-  const filterFields = useMemo(() => meta.fields.slice(0, 3), [meta])
-  const stats = useMemo(() => [
-    { label: meta.metrics[0], value: total },
-    { label: meta.metrics[1], value: rows.filter((row) => row.status === meta.statuses[1]).length },
-    {
-      label: meta.metrics[2],
-      value: rows.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
-    },
-  ], [meta, rows, total])
-
-  const requestNumber = useRef(0)
-  const reload = useCallback(async () => {
-    const current = ++requestNumber.current
-    setErrorMessage('')
-    try {
-      const payload = await listEntries(meta.key, filters)
-      if (current !== requestNumber.current) return
-      setRows(payload.items)
-      setTotal(payload.total)
-    } catch (error) {
-      if (current === requestNumber.current) setErrorMessage(error instanceof Error ? error.message : '业务列表读取失败')
-    }
-  }, [filters, meta.key])
-
-  useEffect(() => {
-    void reload()
-  }, [reload])
-
-  function openCreate() {
-    setCreateValues(Object.fromEntries(meta.fields.map((field) => [field, ''])))
-    setErrorMessage('')
-    setShowCreate(true)
-  }
-
-  async function submitCreate(event: React.FormEvent) {
-    event.preventDefault()
-    setCreating(true)
-    setErrorMessage('')
-    try {
-      const result = await createEntry(meta.key, createValues)
-      if (!result.ok) throw new Error(result.message)
-      setShowCreate(false)
-      await reload()
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : '登记失败')
-    } finally {
-      setCreating(false)
-    }
-  }
-
-  async function runAction(action: string, row: EntryRow) {
-    setErrorMessage('')
-    try {
-      const result = await applyAction(meta.key, Number(row.id), action)
-      if (!result.ok) throw new Error(result.message)
-      await reload()
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : '操作失败')
-    }
-  }
-
-  async function exportRows() {
-    try {
-      await downloadEntries(meta.key, filters)
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : '导出失败')
-    }
-  }
+  const {
+    meta, rows, total, stats, filterFields, filters, setFilters,
+    operator, setOperator, errorMessage, notice,
+    showCreate, setShowCreate, creating, createValues, setCreateValues,
+    detailId, related, receipts,
+    reload, openCreate, submitCreate, runAction, exportRows, loadDetail,
+  } = useWorkbench(moduleKey)
 
   return (
     <section className="page" data-module={meta.key}>
@@ -95,6 +17,15 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
           <p className="page-desc">{meta.desc}</p>
         </div>
         <div className="page-actions">
+          <label className="filter-item">
+            <span>经办人</span>
+            <input
+              data-testid="operator"
+              value={operator}
+              placeholder="提交动作的经办人"
+              onChange={(event) => setOperator(event.target.value)}
+            />
+          </label>
           <button className="btn primary" data-testid="open-create" type="button" onClick={openCreate}>
             登记{meta.entity}
           </button>
@@ -141,6 +72,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
           <tr>
             {meta.fields.map((column) => <th key={column}>{column}</th>)}
             <th>当前状态</th>
+            <th>版本</th>
             <th>可执行动作</th>
           </tr>
         </thead>
@@ -149,6 +81,7 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
             <tr key={String(row.id)} data-testid={`row-${row.id}`} data-status={String(row.status)}>
               {meta.fields.map((column) => <td key={column}>{row[column] ?? '—'}</td>)}
               <td>{row.status}</td>
+              <td>第 {row.version ?? 1} 版</td>
               <td className="row-actions">
                 {meta.actions.map((action) => (
                   <button
@@ -161,18 +94,56 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
                     {action}
                   </button>
                 ))}
+                <button
+                  className="link"
+                  type="button"
+                  data-testid={`detail-${row.id}`}
+                  onClick={() => void loadDetail(Number(row.id))}
+                >
+                  查看关联
+                </button>
               </td>
             </tr>
           ))}
           {!rows.length && (
             <tr>
-              <td className="empty-state" colSpan={meta.fields.length + 2}>
+              <td className="empty-state" colSpan={meta.fields.length + 3}>
                 暂无{meta.name}数据，可先登记{meta.entity}
               </td>
             </tr>
           )}
         </tbody>
       </table></div>
+
+      {detailId !== null && (
+        <section className="detail-panel" data-testid="detail-panel">
+          <h3>{meta.entity} {detailId} 的关联单据与操作回执</h3>
+          <div className="detail-columns">
+            <div>
+              <h4>关联单据</h4>
+              <ul data-testid="related-list">
+                {related.map((item) => (
+                  <li key={`${item.module}-${item.id}`}>
+                    {item.label}（{item.status}）{item.summary}
+                  </li>
+                ))}
+                {!related.length && <li className="empty-state">暂无关联单据</li>}
+              </ul>
+            </div>
+            <div>
+              <h4>操作回执</h4>
+              <ul data-testid="receipt-list">
+                {receipts.map((item) => (
+                  <li key={item.key}>
+                    {item.action} · {item.operator || '未署名'} · {item.created_at}
+                  </li>
+                ))}
+                {!receipts.length && <li className="empty-state">暂无操作回执</li>}
+              </ul>
+            </div>
+          </div>
+        </section>
+      )}
 
       {showCreate && (
         <div className="modal-backdrop" data-testid="create-modal">
@@ -201,7 +172,8 @@ export default function WorkbenchView({ moduleKey }: { moduleKey: string }) {
 
       <footer className="page-foot">
         <span>共 {total} 条{meta.name}记录</span>
-        {errorMessage && <span className="error-text">{errorMessage}</span>}
+        {notice && <span className="notice-text" data-testid="notice">{notice}</span>}
+        {errorMessage && <span className="error-text" data-testid="error">{errorMessage}</span>}
       </footer>
     </section>
   )

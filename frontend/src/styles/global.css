@@ -251,3 +251,47 @@ h2 {
     max-height: 90dvh;
   }
 }
+
+/* 关联单据与操作回执面板：两栏并列，窄屏下自动堆叠。 */
+.detail-panel {
+  margin: 16px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line, #d8dee9);
+  border-radius: 8px;
+  background: var(--panel, #fbfcfe);
+}
+
+.detail-panel h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+}
+
+.detail-panel h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--muted, #5b6577);
+}
+
+.detail-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.detail-columns ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.notice-text {
+  color: var(--ok, #1d7a46);
+  font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .detail-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

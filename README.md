@@ -10,15 +10,17 @@
 ```text
 .
 ├── frontend/                 React + Vite + TypeScript 前端
-│   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
-│   ├── src/data/modules.ts              18个业务模块配置
+│   ├── src/views/WorkbenchView.tsx   全部模块共享工作台（纯展示）
+│   ├── src/composables/useWorkbench.ts  工作台状态与动作
+│   ├── src/data/modules.ts              20 个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
-│   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/routers/resource.py  通用查询/导出/登记/动作/关联/回执接口
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
 │   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/store.py          跨模块写事务、回执去重与冲突回滚
+│   └── tests/test_business_flows.py  跨模块业务链路回归
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -73,7 +75,19 @@ npm run dev
 
 ## 约定
 
-- 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
+- 全部模块共享 `frontend/src/views/WorkbenchView.tsx` 和一套资源路由。
 - 各模块的校验和状态流转位于对应的服务文件中。
-- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
+- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message, entry, version }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 一次写事务会锁定全部模块的记录，跨模块读写在事务里完成；任何一条前置条件不满足都会整批回滚。
+- 动作提交带 `request_key` 时按「模块 + 单据 + 动作 + 请求号」去重，重复送达只生效一次并返回原回执。
+- 动作提交带 `expected_version` 时，单据已被他人更新会直接拒绝，不会覆盖后一次的结果。
+- 每条单据都能查到关联单据（`/api/{module}/{id}/related`）与操作回执（`/api/{module}/{id}/receipts`）。
+
+## 回归
+
+```bash
+python3 backend/tests/test_business_flows.py
+```
+
+这条回归直接驱动领域服务，核对跨模块写入、状态机、冲突回滚与回执去重的真实业务结果。

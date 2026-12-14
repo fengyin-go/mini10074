@@ -1,20 +1,54 @@
-"""模块服务基类：共享查询、登记、动作和统计骨架，业务差异留在各模块文件。"""
+"""模块服务基类：查询、登记、状态机、版本冲突、请求幂等和回执骨架。
+
+业务差异全部留在各模块文件里：字段校验（``validate``）、动作前置条件（``apply``）、
+动作生效后的跨模块写入（``after``）以及关联单据（``related``）。
+任何一条前置条件不满足都会抛 ``ConflictError``，写事务整体回滚，不会留下半成品。
+"""
+
 from __future__ import annotations
 
 from typing import Any
 
-from app.store import store
+from app.store import ConflictError, store
+
+
+def as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def as_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def text_of(entry: dict[str, Any], field: str) -> str:
+    return str(entry.get(field) or "").strip()
+
+
+def reject(message: str) -> None:
+    raise ConflictError(message)
 
 
 class BaseModuleService:
     MODULE = ""
     ENTITY = ""
     LIST_FIELDS: list[str] = []
+    DETAIL_FIELDS: list[str] = []
     REQUIRED_FIELDS: list[str] = []
+    NUMERIC_FIELDS: list[str] = []
     STATUS_ORDER: list[str] = []
     ACTION_RULES: dict[str, str] = {}
+    TRANSITIONS: dict[str, list[str]] = {}
     NEGATIVE_ACTIONS: list[str] = []
-    ACTION_HOLD = None
+    CLOSED_STATUSES: list[str] = []
+    LINKS: list[dict[str, str]] = []
+
+    # ---------- 查询 ----------
 
     def list_entries(
         self,
@@ -33,8 +67,11 @@ class BaseModuleService:
                     if expected.casefold() in str(row.get(field, "")).casefold()
                 ]
         if keyword and self.LIST_FIELDS:
-            field = self.LIST_FIELDS[0]
-            rows = [row for row in rows if keyword.casefold() in str(row.get(field, "")).casefold()]
+            rows = [
+                row for row in rows
+                if any(keyword.casefold() in str(row.get(field, "")).casefold()
+                       for field in self.LIST_FIELDS)
+            ]
         if status:
             rows = [row for row in rows if row.get("status") == status]
         total = len(rows)
@@ -44,62 +81,175 @@ class BaseModuleService:
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)
 
-    def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
-        with store.edit(self.MODULE):
-            return self._create_entry(values)
+    def receipts(self, entry_id: int) -> list[dict[str, Any]]:
+        return store.receipts_for(self.MODULE, entry_id)
 
-    def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
-        missing = [
-            field for field in self.REQUIRED_FIELDS
+    # ---------- 登记 ----------
+
+    def validate(self, values: dict[str, Any]) -> list[str]:
+        """返回字段级错误；空列表表示可以登记。"""
+        errors = [
+            f"缺少必填字段：{field}"
+            for field in self.REQUIRED_FIELDS
             if not str(values.get(field) or "").strip()
         ]
-        if missing:
-            return None, missing
-        rows = store.rows(self.MODULE)
-        entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
-        entry.update({field: values.get(field) for field in self.LIST_FIELDS})
-        entry["status"] = self.STATUS_ORDER[0]
-        entry["pending"] = True
-        entry["abnormal"] = False
-        rows.append(entry)
-        return entry, []
+        for field in self.NUMERIC_FIELDS:
+            raw = str(values.get(field) or "").strip()
+            if raw and as_float(raw, -1) < 0:
+                errors.append(f"{field}必须是非负数字")
+        return errors
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+    def normalize(self, values: dict[str, Any]) -> dict[str, Any]:
+        """把表单值转成入库值；数字字段转成数字，其余去掉首尾空白。"""
+        record: dict[str, Any] = {}
+        for field in self.LIST_FIELDS:
+            raw = values.get(field)
+            if field in self.NUMERIC_FIELDS:
+                record[field] = as_float(raw) if str(raw or "").strip() else 0
+            else:
+                record[field] = str(raw or "").strip()
+        return record
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry = store.find(self.MODULE, entry_id)
-        if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
-        target = self.ACTION_RULES.get(action)
-        if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
-        hold = self.ACTION_HOLD
-        if hold and action == hold['action']:
-            field = hold['match_field']
-            if not entry.get(field):
-                return None, f"缺少{field}，无法核验"
-            if any(row.get(field) == entry[field] and row['status'] == hold['source_status']
-                   for row in store.rows(hold['source'])):
-                return None, hold['message']
-        entry["status"] = target
-        entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
-        entry["abnormal"] = action in self.NEGATIVE_ACTIONS
+    def create_entry(
+        self,
+        values: dict[str, Any],
+        *,
+        operator: str = "",
+        request_key: str = "",
+    ) -> tuple[dict[str, Any] | None, str]:
+        if request_key:
+            replay = store.receipt(f"{self.MODULE}:new:{request_key}")
+            if replay:
+                entry = store.find(self.MODULE, int(replay["entry_id"]))
+                if entry is not None:
+                    return entry, f"重复请求已返回原回执：{self.ENTITY}{entry['id']}"
+        errors = self.validate(values)
+        if errors:
+            return None, "；".join(errors)
+        with store.transaction() as snapshot:
+            if request_key:
+                replay = store.receipt(f"{self.MODULE}:new:{request_key}")
+                if replay:
+                    entry = store.find(self.MODULE, int(replay["entry_id"]))
+                    if entry is not None:
+                        return entry, f"重复请求已返回原回执：{self.ENTITY}{entry['id']}"
+            record = self.normalize(values)
+            record.update(
+                status=self.STATUS_ORDER[0],
+                pending=True,
+                abnormal=False,
+                version=1,
+                登记人=operator or record.get("操作人", "") or record.get("负责人", ""),
+            )
+            self.before_create(record, snapshot)
+            entry = store.append(self.MODULE, record)
+            self.after_create(entry, snapshot)
+            if request_key:
+                store.save_receipt(
+                    f"{self.MODULE}:new:{request_key}", self.MODULE, entry["id"],
+                    "登记", operator, {"status": entry["status"]},
+                )
+        return entry, f"{self.ENTITY}已登记"
+
+    def before_create(self, record: dict[str, Any], snapshot: dict[str, list[dict]]) -> None:
+        """登记前的跨模块准入校验；不满足时抛 ConflictError。"""
+
+    def after_create(self, entry: dict[str, Any], snapshot: dict[str, list[dict]]) -> None:
+        """登记后的跨模块写入。"""
+
+    # ---------- 动作 ----------
+
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        *,
+        operator: str = "",
+        expected_version: int | None = None,
+        request_key: str = "",
+        values: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        receipt_key = f"{self.MODULE}:{entry_id}:{action}:{request_key}" if request_key else ""
+        if receipt_key:
+            replay = store.receipt(receipt_key)
+            if replay:
+                entry = store.find(self.MODULE, entry_id)
+                return entry, f"重复请求已返回原回执：{self.ENTITY}{entry_id}的{action}"
+        with store.transaction() as snapshot:
+            entry = store.find(self.MODULE, entry_id)
+            if entry is None:
+                return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+            if receipt_key:
+                replay = store.receipt(receipt_key)
+                if replay:
+                    return entry, f"重复请求已返回原回执：{self.ENTITY}{entry_id}的{action}"
+            if expected_version is not None and int(entry.get("version", 1)) != int(expected_version):
+                return None, (
+                    f"{self.ENTITY}{entry_id}已被他人更新到第{entry.get('version')}版，"
+                    f"提交基于第{expected_version}版，请刷新后重做"
+                )
+            target = self.ACTION_RULES.get(action)
+            if target is None:
+                return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+            allowed = self.TRANSITIONS.get(action)
+            if allowed is not None and entry["status"] not in allowed:
+                return None, (
+                    f"{self.ENTITY}{entry_id}当前是「{entry['status']}」，"
+                    f"只有{'、'.join(allowed)}时才能{action}"
+                )
+            payload = values or {}
+            self.apply(entry, action, operator, payload, snapshot)
+            entry["status"] = target
+            entry["pending"] = target not in self.CLOSED_STATUSES
+            entry["abnormal"] = action in self.NEGATIVE_ACTIONS
+            entry["version"] = int(entry.get("version", 1)) + 1
+            if operator:
+                entry["最后操作人"] = operator
+            self.after(entry, action, operator, snapshot)
+            if receipt_key:
+                store.save_receipt(
+                    receipt_key, self.MODULE, entry_id, action, operator,
+                    {"status": entry["status"], "version": entry["version"]},
+                )
         return entry, f"{self.ENTITY}已{action}"
 
+    def apply(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        operator: str,
+        values: dict[str, Any],
+        snapshot: dict[str, list[dict]],
+    ) -> None:
+        """动作前置条件与本单字段回填；不满足时抛 ConflictError。"""
+
+    def after(
+        self,
+        entry: dict[str, Any],
+        action: str,
+        operator: str,
+        snapshot: dict[str, list[dict]],
+    ) -> None:
+        """动作生效后的跨模块写入。"""
+
+    # ---------- 关联与统计 ----------
+
+    def related(self, entry: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    def link_spec(self) -> list[dict[str, str]]:
+        return self.LINKS
+
     def domain_snapshot(self) -> dict[str, Any]:
-        """返回本模块的状态统计与业务对象，供其他模块读取。"""
         rows = store.rows(self.MODULE)
-        by_status = {
-            status: sum(1 for row in rows if row.get("status") == status)
-            for status in self.STATUS_ORDER
-        }
         return {
             "module": self.MODULE,
             "entity": self.ENTITY,
             "artifact": f"{self.ENTITY}状态记录",
             "count": len(rows),
-            "by_status": by_status,
+            "by_status": {
+                status: sum(1 for row in rows if row.get("status") == status)
+                for status in self.STATUS_ORDER
+            },
             "abnormal": sum(1 for row in rows if row.get("abnormal")),
         }
